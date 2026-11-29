@@ -1,0 +1,12 @@
+# Environment
+.venv/
+*.egg-info/
+__pycache__/
+.DS_Store
+
+# Downloaded data and everything the pipeline regenerates
+data/
+checkpoints/
+figures/
+results/*
+!results/REFERENCE.md

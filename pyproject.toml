@@ -11,7 +11,7 @@ dependencies = [
     "scikit-learn>=1.4",
     "torch>=2.2",
     "xgboost>=2.0",
-    "TorchCRF>=1.1",
+    "pytorch-crf>=0.7.2",
     "matplotlib>=3.8",
     "seaborn>=0.13",
     "pyyaml>=6.0",
@@ -19,7 +19,7 @@ dependencies = [
 
 [build-system]
 requires = ["setuptools>=64"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["src*"]

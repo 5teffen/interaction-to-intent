@@ -3,27 +3,30 @@ Stage 1: XGBoost on Summary Features
 =====================================
 Sequence-level classification using fixed-length summary feature vectors.
 
+The boosting budget is chosen by nested leave-one-dataset-out on the three
+development datasets. `--n-estimators` is the common maximum every curve is
+run to. Trees are fit without an eval set, then each prefix is scored with
+validation macro-F1. A prefix of k trees matches a fresh model of k trees, so
+the outer score reads that checkpoint and the recipes model is a fresh fit of
+the epoch chosen from the three two-dataset curves.
+
 Modes:
-    cv    — LOSO cross-validation only (default)
-    full  — Refit on all training data, evaluate on test
-    both  — CV then full (uses median best_n_estimators from CV)
+    cv    — nested selection only; writes outer scores and the final budget
+    full  — fresh fit on all development datasets, then one test evaluation
+    both  — cv, then the fresh fit for the budget those development curves chose
 
 Usage:
-    # LOSO cross-validation
     python train_stage1_xgboost.py --data train_summary.pkl --save-model checkpoints/
 
-    # Full training from CV checkpoint
     python train_stage1_xgboost.py --data train_summary.pkl --mode full \
         --test-data test_summary.pkl --cv-checkpoint checkpoints/xgboost_loso_cv.pkl \
         --save-model checkpoints/
 
-    # Both in one run
     python train_stage1_xgboost.py --data train_summary.pkl --mode both \
         --test-data test_summary.pkl --save-model checkpoints/
 """
 
 import argparse
-import json
 import pickle
 import sys
 import numpy as np
@@ -36,9 +39,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import (
-    accuracy_score, f1_score, classification_report, confusion_matrix,
-)
+from sklearn.metrics import classification_report, confusion_matrix
 from xgboost import XGBClassifier
 
 import src.constants as C
@@ -48,11 +49,11 @@ from src.constants import (
     SUMMARY_FEATURE_GROUPS,
 )
 from src.training import (
-    loso_splits, print_loso_summary, save_cv_checkpoint,
-    save_test_epoch_log, resolve_n_epochs, standardize_per_source, write_cv_json,
-    save_test_results,
+    print_loso_summary, save_cv_checkpoint, resolve_n_epochs,
+    standardize_per_source, write_cv_json, save_test_results, run_nested_lodo,
+    macro_f1, classification_metrics,
 )
-from src.metrics import agreement_scores, metric_bundle, format_bundle
+from src.metrics import metric_bundle, format_bundle
 
 
 def load_data(path: str) -> dict:
@@ -84,92 +85,101 @@ def _make_xgb(args, patience=None, n_estimators_override=None):
     return XGBClassifier(**kwargs)
 
 
-# ── LOSO Cross-Validation ────────────────────────────────────────────────────
+# ── Nested leave-one-dataset-out ─────────────────────────────────────────────
 
-def run_loso_cv(features, labels, datasets, feature_names, task_map, args):
-    folds = loso_splits(datasets, TRAIN_DATASETS)
+def _split_xy(features, labels, datasets, sources):
+    idx = np.where(np.isin(datasets, list(sources)))[0]
+    return features[idx], labels[idx], datasets[idx]
 
-    print(f"\n{'='*70}")
-    print(f"  LOSO Cross-Validation ({len(folds)} folds) | XGBoost")
-    print(f"{'='*70}")
 
-    fold_results = []
-    agg_true_list, agg_pred_list = [], []
-    importances_accum = np.zeros(features.shape[1])
+def run_nested_cv(features, labels, datasets, feature_names, task_map, args):
+    """
+    Six one-dataset boosters choose the outer checkpoints. Three two-dataset
+    boosters are fit to the common maximum with no eval set; the outer score
+    reads one prefix, and the full prefix curves choose the final budget.
+    """
+    print(f"\n  Model: XGBoost  |  common maximum: {args.n_estimators} rounds")
+    print("  No eval set during fitting. Validation macro-F1 is scored "
+          "on each prefix afterwards.")
 
-    for train_idx, val_idx, held_out in folds:
-        print(f"\n  -- Fold: hold out '{held_out}' --")
-        X_train, X_val = features[train_idx], features[val_idx]
-        y_train, y_val = labels[train_idx], labels[val_idx]
-
-        train_sources = np.unique(datasets[train_idx])
-        print(f"    Train: {len(train_idx)} seqs from {list(train_sources)}  "
-              f"Val: {len(val_idx)} seqs from [{held_out}]")
-        print(f"    Val label dist: {dict(Counter(y_val))}")
+    def fit_run(train_sources, val_source, capture_epoch):
+        X_train, y_train, src_train = _split_xy(
+            features, labels, datasets, train_sources,
+        )
+        X_val, y_val, src_val = _split_xy(
+            features, labels, datasets, [val_source],
+        )
+        if len(y_train) == 0 or len(y_val) == 0:
+            raise ValueError(
+                f"empty split train={list(train_sources)} val={val_source}"
+            )
+        print(f"      n_train={len(y_train)}  n_val={len(y_val)}  "
+              f"val labels={dict(Counter(y_val))}")
 
         if args.normalize == "per-source":
-            X_train = standardize_per_source(X_train, datasets[train_idx])
-            X_val = standardize_per_source(X_val, datasets[val_idx])
+            X_train = standardize_per_source(X_train, src_train)
+            X_val = standardize_per_source(X_val, src_val)
         else:
             scaler = StandardScaler()
             X_train = scaler.fit_transform(X_train)
             X_val = scaler.transform(X_val)
 
-        model = _make_xgb(args, patience=args.patience)
-        model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+        n_rounds = args.n_estimators
+        if capture_epoch is not None and not (1 <= capture_epoch <= n_rounds):
+            raise ValueError(
+                f"capture_epoch {capture_epoch} is outside 1..{n_rounds}"
+            )
+        # Held-out labels are not passed to fit. Early stopping would let
+        # them choose the number of trees.
+        model = _make_xgb(args, patience=None, n_estimators_override=n_rounds)
+        model.fit(X_train, y_train, verbose=False)
 
-        best_n = model.best_iteration + 1
-        y_pred = model.predict(X_val)
-        acc = accuracy_score(y_val, y_pred)
-        f1_m = f1_score(y_val, y_pred, average="macro")
-        f1_w = f1_score(y_val, y_pred, average="weighted")
-        agr = agreement_scores(y_val, y_pred)
+        curve = []
+        captured_pred = None
+        for k in range(1, n_rounds + 1):
+            pred = model.predict(X_val, iteration_range=(0, k))
+            curve.append(macro_f1(y_val, pred, N_CLASSES))
+            if capture_epoch is not None and k == capture_epoch:
+                captured_pred = pred
+            if k % 100 == 0 or k == n_rounds or k == capture_epoch:
+                print(f"      round {k:4d}/{n_rounds}: "
+                      f"val_macro_f1={curve[-1]:.4f}", flush=True)
 
-        print(f"    acc={acc:.4f}  f1_macro={f1_m:.4f}  f1_weighted={f1_w:.4f}  "
-              f"mcc={agr['mcc']:.4f}  kappa={agr['kappa']:.4f}  "
-              f"best_n_estimators={best_n}")
+        out = {"curve": curve, "n_train": len(y_train), "n_val": len(y_val)}
+        if capture_epoch is not None:
+            if captured_pred is None:
+                raise RuntimeError(f"round {capture_epoch} was not captured")
+            out["y_true"] = y_val
+            out["y_pred"] = captured_pred
+            out["metrics"] = classification_metrics(y_val, captured_pred, N_CLASSES)
+        return out
 
-        fold_results.append({
-            "held_out_source": held_out,
-            "accuracy": float(acc),
-            "f1_macro": float(f1_m),
-            "f1_weighted": float(f1_w),
-            "mcc": agr["mcc"],
-            "kappa": agr["kappa"],
-            "best_n_estimators": best_n,
-            "n_train": len(train_idx),
-            "n_val": len(val_idx),
-            "confusion_matrix": confusion_matrix(
-                y_val, y_pred, labels=list(range(N_CLASSES))).tolist(),
-        })
-        agg_true_list.append(y_val)
-        agg_pred_list.append(y_pred)
-        importances_accum += model.feature_importances_
+    result = run_nested_lodo(list(TRAIN_DATASETS), fit_run)
+    fold_results = result["fold_results"]
+    selection = result["selection"]
 
     print_loso_summary(fold_results,
                        ["accuracy", "f1_macro", "f1_weighted", "mcc", "kappa"])
+    print(f"\n  Fresh-fit rounds (mean of the two-dataset curves): "
+          f"{selection['final_epoch']}")
 
-    agg_true = np.concatenate(agg_true_list)
-    agg_pred = np.concatenate(agg_pred_list)
-    bundle = metric_bundle(agg_true, agg_pred, n_classes=N_CLASSES, n_boot=2000)
-    print(f"\n  Chance-corrected agreement (aggregated, 95% bootstrap CI):")
+    bundle = metric_bundle(
+        result["y_true"], result["y_pred"], n_classes=N_CLASSES, n_boot=2000,
+    )
+    print(f"\n  Chance-corrected agreement (outer checkpoints, 95% bootstrap CI):")
     print(f"    {format_bundle(bundle, keys=['mcc', 'kappa', 'balanced_accuracy'])}")
 
     target_names = [TASK_LABEL_MAP[i] for i in range(N_CLASSES)]
-    print(f"\n  Classification Report (all folds aggregated):")
-    print(classification_report(agg_true, agg_pred, target_names=target_names, digits=4))
+    print(f"\n  Classification Report (outer checkpoints aggregated):")
+    print(classification_report(
+        result["y_true"], result["y_pred"], target_names=target_names, digits=4,
+    ))
 
-    cm = confusion_matrix(agg_true, agg_pred)
+    cm = confusion_matrix(result["y_true"], result["y_pred"])
     print("  Confusion Matrix:")
     print(f"  {'':>10s}  " + "  ".join(f"{s:>7s}" for s in TASK_SHORT))
     for i, row in enumerate(cm):
         print(f"  {TASK_SHORT[i]:>10s}  " + "  ".join(f"{v:7d}" for v in row))
-
-    avg_importance = importances_accum / len(folds)
-    sorted_idx = np.argsort(avg_importance)[::-1]
-    print(f"\n  Top 15 Features (avg importance across folds):")
-    for rank, idx in enumerate(sorted_idx[:15]):
-        print(f"    {rank+1:2d}. {feature_names[idx]:30s}  {avg_importance[idx]:.4f}")
 
     if args.save_model:
         save_dir = Path(args.save_model)
@@ -180,13 +190,12 @@ def run_loso_cv(features, labels, datasets, feature_names, task_map, args):
             "n_estimators": args.n_estimators,
             "max_depth": args.max_depth,
             "learning_rate": args.learning_rate,
-            "patience": args.patience,
         }, extra={
             "feature_names": feature_names,
             "task_label_map": task_map,
-        })
+        }, selection=selection)
 
-    return fold_results
+    return fold_results, selection
 
 
 # ── Full Training + Test Evaluation ──────────────────────────────────────────
@@ -197,6 +206,9 @@ def run_full_training(features, labels, train_sources, n_estimators, test_data,
     print(f"  Full Training | XGBoost | n_estimators={n_estimators}")
     print(f"{'='*70}")
 
+    # Fresh fit on every development dataset for the budget chosen from the
+    # two-dataset curves. The test set is not an eval set: it is scored once
+    # after fitting.
     scaler = None
     if args.normalize == "per-source":
         X_train = standardize_per_source(features, train_sources)
@@ -204,7 +216,6 @@ def run_full_training(features, labels, train_sources, n_estimators, test_data,
         scaler = StandardScaler()
         X_train = scaler.fit_transform(features)
 
-    test_eval_set = []
     X_test, y_test = None, None
     if test_data is not None:
         if args.normalize == "per-source":
@@ -213,33 +224,17 @@ def run_full_training(features, labels, train_sources, n_estimators, test_data,
         else:
             X_test = scaler.transform(test_data["features"])
         y_test = test_data["labels"]
-        test_eval_set = [(X_test, y_test)]
         print(f"  Train: {len(features)} seqs | Test: {len(y_test)} seqs")
 
     model = _make_xgb(args, patience=None, n_estimators_override=n_estimators)
-    model.fit(X_train, labels, eval_set=test_eval_set, verbose=20)
+    model.fit(X_train, labels, verbose=False)
 
-    # Per-round test monitoring
-    if test_data is not None and args.save_model:
-        evals = model.evals_result()
-        if evals and "validation_0" in evals:
-            test_log = []
-            metrics_dict = evals["validation_0"]
-            n_rounds = len(next(iter(metrics_dict.values())))
-            for i in range(n_rounds):
-                entry = {"round": i + 1}
-                for metric_name, values in metrics_dict.items():
-                    entry[metric_name] = float(values[i])
-                test_log.append(entry)
-            save_test_epoch_log(test_log, f"xgboost_{args.label_scheme}", args.save_model)
-
-    # Final test evaluation
     if test_data is not None:
         y_pred = model.predict(X_test)
-        acc = accuracy_score(y_test, y_pred)
-        f1_m = f1_score(y_test, y_pred, average="macro")
-        f1_w = f1_score(y_test, y_pred, average="weighted")
-        per_class = f1_score(y_test, y_pred, average=None, labels=list(range(N_CLASSES)))
+        scored = classification_metrics(y_test, y_pred, N_CLASSES)
+        acc = scored["accuracy"]
+        f1_m = scored["f1_macro"]
+        f1_w = scored["f1_weighted"]
 
         bundle = metric_bundle(y_test, y_pred, n_classes=N_CLASSES, n_boot=2000)
         print(f"\n  Test Results:")
@@ -303,17 +298,19 @@ def main():
     parser.add_argument("--test-data", type=str, default=None,
                         help="Path to test_summary.pkl (required for full mode)")
     parser.add_argument("--mode", choices=["cv", "full", "both"], default="cv",
-                        help="cv=LOSO only, full=refit+test, both=CV then full")
+                        help="cv=nested epoch selection, full=fresh fit+one test "
+                             "eval, both=selection then the fresh fit")
     parser.add_argument("--save-model", type=str, default=None,
                         help="Directory to save checkpoints")
     parser.add_argument("--cv-checkpoint", type=str, default=None,
                         help="Path to prior LOSO CV checkpoint (for full mode)")
     parser.add_argument("--fixed-iterations", type=int, default=None,
                         help="Override n_estimators for full mode")
-    parser.add_argument("--n-estimators", type=int, default=1000,
-                        help="Max boosting rounds (upper bound for CV early stopping)")
+    parser.add_argument("--n-estimators", type=int, default=300,
+                        help="Common maximum boosting rounds. Every inner and "
+                             "development run trains for this many rounds.")
     parser.add_argument("--patience", type=int, default=15,
-                        help="Early stopping patience (rounds)")
+                        help="Unused. Rounds are not chosen by early stopping.")
     parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument("--learning-rate", type=float, default=0.05)
     parser.add_argument("--subsample", type=float, default=0.8)
@@ -388,9 +385,10 @@ def main():
     print(f"  Sources: {dict(Counter(datasets))}")
 
     fold_results = None
+    selection = None
 
     if args.mode in ("cv", "both"):
-        fold_results = run_loso_cv(
+        fold_results, selection = run_nested_cv(
             features, labels, datasets, feature_names, task_map, args,
         )
         if args.cv_json:
@@ -399,11 +397,13 @@ def main():
                 label_scheme=args.label_scheme, normalize=args.normalize,
                 seed=args.seed,
                 ablation={"drop_group": args.drop_group, "keep_only": args.keep_only},
+                selection=selection,
             )
 
     if args.mode in ("full", "both"):
-        n_estimators = resolve_n_epochs(args, fold_results)
-        print(f"\n  Using n_estimators={n_estimators} for full training")
+        n_estimators = resolve_n_epochs(args, fold_results, selection=selection)
+        print(f"\n  Using n_estimators={n_estimators} for the fresh fit on all "
+              f"development datasets")
 
         test_data = load_data(args.test_data) if args.test_data else None
         if test_data is not None:

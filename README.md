@@ -31,6 +31,23 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
+The Stage 2 CRF comes from the `pytorch-crf` package (`import torchcrf`). If an older
+environment has the unrelated `TorchCRF` package, run `pip uninstall TorchCRF` first: on
+macOS the two install into the same case-insensitive folder.
+
+## Smoke test before a full run
+
+```bash
+make data     # once
+make smoke    # whole pipeline on a tiny subsample, ~10 min on a laptop
+```
+
+`make smoke` keeps `SMOKE_PER_CLASS` (default 4) sequences per (dataset, task), shrinks the
+budgets (5 boosting rounds, 2 epochs, 12 composed sessions per source), and runs every step
+of `make all` (both tables, all figures) into `data/smoke/` only. It does not touch
+`data/processed/`, `checkpoints/`, `figures/` or `results/`. The numbers it prints mean
+nothing; it passes if it ends with `Smoke test passed`.
+
 ## Reproducing individual results
 
 Each paper artifact has its own target. `make all` runs all of them.

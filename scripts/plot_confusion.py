@@ -88,11 +88,22 @@ def plot_panel(ax, cm, title, labels, show_ylabel):
 
 def main():
     p = argparse.ArgumentParser(description="Plot normalized confusion matrices")
-    p.add_argument("--xgb", default=_latest("checkpoints/xgboost_fine_loso_cv_*.pkl"))
-    p.add_argument("--bigru", default=_latest("checkpoints/bigru_fine_loso_cv_*.pkl"))
-    p.add_argument("--unigru", default=_latest("checkpoints/stage2_A_fine_loso_cv_*.pkl"))
+    p.add_argument("--ckpt-dir", default="checkpoints",
+                   help="Where the defaults below look for the latest CV checkpoints")
+    p.add_argument("--xgb", default=None)
+    p.add_argument("--bigru", default=None)
+    p.add_argument("--unigru", default=None)
     p.add_argument("--out", default="figures/confusion_matrices")
     args = p.parse_args()
+    d = args.ckpt_dir
+    args.xgb = args.xgb or _latest(f"{d}/xgboost_fine_loso_cv_*.pkl")
+    args.bigru = args.bigru or _latest(f"{d}/bigru_fine_loso_cv_*.pkl")
+    args.unigru = args.unigru or _latest(f"{d}/stage2_A_fine_loso_cv_*.pkl")
+    missing = [n for n, v in [("xgb", args.xgb), ("bigru", args.bigru),
+                              ("unigru", args.unigru)] if v is None]
+    if missing:
+        p.error(f"no fine-scheme CV checkpoint in {d} for: {', '.join(missing)} "
+                "(run `make table1` first)")
 
     panels = [
         (args.xgb, "(a) XGBoost + Summary"),

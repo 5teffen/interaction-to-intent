@@ -14,6 +14,11 @@ Usage:
         --output data/processed/results.json
 """
 
+# Torch and XGBoost each ship an OpenMP runtime; loading both with multiple
+# OpenMP threads segfaults on some macOS setups. Must be set before importing them.
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import argparse
 import json
 import logging
@@ -90,7 +95,11 @@ def _format_cv_results(cv_ckpt: dict | None) -> dict | None:
     if not fold_results:
         return None
 
-    metric_keys = [k for k in fold_results[0] if k not in ("held_out_source", "n_train", "n_val")]
+    skip = {
+        "held_out_source", "n_train", "n_val", "selected_epoch",
+        "refit_sources", "inner_runs", "confusion_matrix",
+    }
+    metric_keys = [k for k in fold_results[0] if k not in skip]
     summary = {}
     for key in metric_keys:
         values = [r[key] for r in fold_results if isinstance(r.get(key), (int, float))]
@@ -98,11 +107,13 @@ def _format_cv_results(cv_ckpt: dict | None) -> dict | None:
             summary[key] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
 
     return {
-        "type": "loso_cv",
+        "type": cv_ckpt.get("mode", "loso_cv"),
         "n_folds": len(fold_results),
         "per_fold": fold_results,
         "summary": summary,
         "median_epoch": cv_ckpt.get("median_epoch"),
+        "final_epoch": cv_ckpt.get("final_epoch"),
+        "outer_epochs": cv_ckpt.get("outer_epochs"),
     }
 
 
@@ -331,57 +342,50 @@ def main():
 
     results = {"task_labels": TASK_LABEL_MAP, "task_short": TASK_SHORT, "models": []}
 
-    # Stage 1: XGBoost
-    xgb_ckpt = _find_checkpoint(ckpt_dir, "stage1_xgboost_*.pkl")
-    xgb_cv = _find_cv_checkpoint(ckpt_dir, "xgboost_*loso_cv_*.pkl")
-    test_summary_path = test_dir / "test_summary.pkl"
-    if xgb_ckpt and test_summary_path.exists():
-        with open(test_summary_path, "rb") as f:
-            test_summary = pickle.load(f)
-        results["models"].append(evaluate_xgboost(xgb_ckpt, test_summary, xgb_cv))
+    def _load(path):
+        if not path.exists():
+            return None
+        with open(path, "rb") as f:
+            return pickle.load(f)
 
-    # Stage 1: BiGRU / BiGRU+Attn (share the same test data)
-    test_temporal_path = test_dir / "test_temporal.pkl"
-    test_temporal = None
-    if test_temporal_path.exists():
-        with open(test_temporal_path, "rb") as f:
-            test_temporal = pickle.load(f)
+    test_summary = _load(test_dir / "test_summary.pkl")
+    test_temporal = _load(test_dir / "test_temporal.pkl")
+    test_s2a = _load(test_dir / "test_stage2_variantA.pkl")
+    test_s2b = _load(test_dir / "test_stage2_variantB.pkl")
 
-    bigru_ckpt = _find_checkpoint(ckpt_dir, "stage1_bigru_*.pt", exclude="_attn_")
-    bigru_cv = _find_cv_checkpoint(ckpt_dir, "bigru_*loso_cv_*.pkl", exclude="_attn_")
-    if bigru_ckpt and test_temporal is not None:
-        results["models"].append(
-            evaluate_bigru(bigru_ckpt, test_temporal, device, bigru_cv)
-        )
+    # One pass per label scheme, so a run of both schemes evaluates both
+    # (each evaluator reads the scheme from its checkpoint and remaps labels).
+    for sc in ("fine", "coarse"):
+        # Stage 1: XGBoost
+        xgb_ckpt = _find_checkpoint(ckpt_dir, f"stage1_xgboost_{sc}_*.pkl")
+        xgb_cv = _find_cv_checkpoint(ckpt_dir, f"xgboost_{sc}_loso_cv_*.pkl")
+        if xgb_ckpt and test_summary is not None:
+            results["models"].append(evaluate_xgboost(xgb_ckpt, test_summary, xgb_cv))
 
-    bigru_attn_ckpt = _find_checkpoint(ckpt_dir, "stage1_bigru_*_attn_*.pt")
-    bigru_attn_cv = _find_cv_checkpoint(ckpt_dir, "bigru_*_attn_*loso_cv_*.pkl")
-    if bigru_attn_ckpt and test_temporal is not None:
-        results["models"].append(
-            evaluate_bigru(bigru_attn_ckpt, test_temporal, device, bigru_attn_cv)
-        )
+        # Stage 1: BiGRU / BiGRU+Attn (share the same test data)
+        bigru_ckpt = _find_checkpoint(ckpt_dir, f"stage1_bigru_{sc}_*.pt", exclude="_attn_")
+        bigru_cv = _find_cv_checkpoint(ckpt_dir, f"bigru_{sc}_loso_cv_*.pkl", exclude="_attn_")
+        if bigru_ckpt and test_temporal is not None:
+            results["models"].append(
+                evaluate_bigru(bigru_ckpt, test_temporal, device, bigru_cv)
+            )
 
-    # Stage 2: Variant A
-    s2a_ckpt = _find_checkpoint(ckpt_dir, "stage2_A_*unigru*.pt")
-    s2a_cv = _find_cv_checkpoint(ckpt_dir, "stage2_A_*loso_cv_*.pkl")
-    test_s2a_path = test_dir / "test_stage2_variantA.pkl"
-    if s2a_ckpt and test_s2a_path.exists():
-        with open(test_s2a_path, "rb") as f:
-            test_s2a = pickle.load(f)
-        results["models"].append(
-            evaluate_stage2(s2a_ckpt, test_s2a, device, args.boundary_tolerance, s2a_cv)
-        )
+        bigru_attn_ckpt = _find_checkpoint(ckpt_dir, f"stage1_bigru_{sc}_attn_*.pt")
+        bigru_attn_cv = _find_cv_checkpoint(ckpt_dir, f"bigru_{sc}_attn_loso_cv_*.pkl")
+        if bigru_attn_ckpt and test_temporal is not None:
+            results["models"].append(
+                evaluate_bigru(bigru_attn_ckpt, test_temporal, device, bigru_attn_cv)
+            )
 
-    # Stage 2: Variant B
-    s2b_ckpt = _find_checkpoint(ckpt_dir, "stage2_B_*unigru*.pt")
-    s2b_cv = _find_cv_checkpoint(ckpt_dir, "stage2_B_*loso_cv_*.pkl")
-    test_s2b_path = test_dir / "test_stage2_variantB.pkl"
-    if s2b_ckpt and test_s2b_path.exists():
-        with open(test_s2b_path, "rb") as f:
-            test_s2b = pickle.load(f)
-        results["models"].append(
-            evaluate_stage2(s2b_ckpt, test_s2b, device, args.boundary_tolerance, s2b_cv)
-        )
+        # Stage 2: Variant A / Variant B
+        for var, tag, test_s2 in (("A", "raw_concatenation", test_s2a),
+                                  ("B", "feature_stitching", test_s2b)):
+            ckpt = _find_checkpoint(ckpt_dir, f"stage2_{var}_{tag}_{sc}_unigru*.pt")
+            cv = _find_cv_checkpoint(ckpt_dir, f"stage2_{var}_{sc}_loso_cv_*.pkl")
+            if ckpt and test_s2 is not None:
+                results["models"].append(
+                    evaluate_stage2(ckpt, test_s2, device, args.boundary_tolerance, cv)
+                )
 
     # Write results
     output_path = Path(args.output)

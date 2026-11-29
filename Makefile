@@ -3,6 +3,7 @@
 #
 # Quick start:
 #   make data       # download the dataset from Zenodo into data/processed/
+#   make smoke      # ~minutes: whole pipeline on a tiny subsample (data/smoke/)
 #   make all        # reproduce every table and figure
 #
 # Or reproduce a single paper artifact:
@@ -14,6 +15,7 @@
 #   SCHEME = fine|coarse     7-class tasks (fine) or 3-class groups (coarse)
 #   NORM   = per-source|global   feature standardization (per-source is reported)
 #   SEEDS  = 42[,43,...]      seeds for ablations / multi-seed runs
+#   SMOKE_PER_CLASS = 4      sequences per (dataset, task) kept by `make smoke`
 
 SHELL  := /bin/bash
 PYTHON := python
@@ -33,25 +35,41 @@ RES_DIR   := results
 TRAIN_CSV := $(PROC_DIR)/train_filtered.csv
 TEST_CSV  := $(PROC_DIR)/test_filtered.csv
 
-# Zenodo dataset (concept DOI resolves to the latest version).
-ZENODO_DOI ?= 10.5281/zenodo.21207995
-ZENODO_ID   = $(lastword $(subst ., ,$(ZENODO_DOI)))
+# Zenodo dataset record. The record-wide `files-archive` endpoint returns 403,
+# so the dataset zip is fetched directly.
+ZENODO_DOI  ?= 10.5281/zenodo.21207995
+ZENODO_ID    = $(lastword $(subst ., ,$(ZENODO_DOI)))
+ZENODO_FILE ?= interactions2intent-dataset.zip
+ZENODO_URL   = https://zenodo.org/api/records/$(ZENODO_ID)/files/$(ZENODO_FILE)/content
+DL_DIR      := $(DATA_DIR)/.download
 
 # Stage 2 hyperparameters (defaults reproduce the reported numbers).
 S2_DROPOUT ?= 0.3
 S2_WD      ?= 1e-4
 S2_DECAY   ?= 1.0
 
+# Training budgets (common maxima for the nested-LOSO curves) and the number of
+# composed Stage 2 sessions per source. Defaults reproduce the paper; `make
+# smoke` shrinks them.
+XGB_N_EST    ?= 300
+BIGRU_EPOCHS ?= 50
+S2_EPOCHS    ?= 80
+N_SESSIONS   ?= 2000
+
+# Smoke test: tiny stratified subsample, own output tree, tiny budgets.
+SMOKE_DIR       ?= $(DATA_DIR)/smoke
+SMOKE_PER_CLASS ?= 4
+
 .PHONY: all data table1 table2 figures \
         fig-confusion fig-dataset fig-composition \
         features sequences evaluate \
-        _stage1 _stage2 clean help
+        _stage1 _stage2 _ablate test smoke smoke-clean clean help
 
 # ── One-shot ─────────────────────────────────────────────────────────────────
 all: table1 table2 figures
 
 help:
-	@sed -n '1,20p' Makefile
+	@sed -n '1,22p' Makefile
 
 # ── Step 0: dataset ──────────────────────────────────────────────────────────
 # The full dataset — interaction sequences AND projection coordinates — comes
@@ -60,13 +78,16 @@ help:
 data: $(TRAIN_CSV)
 $(TRAIN_CSV):
 	@mkdir -p $(PROC_DIR) $(PROJ_DIR)
-	@echo "Downloading dataset from Zenodo ($(ZENODO_DOI))..."
-	curl -L "https://zenodo.org/api/records/$(ZENODO_ID)/files-archive" -o /tmp/h2i-data.zip
-	unzip -o /tmp/h2i-data.zip -d /tmp/h2i-data
-	cp "$$(find /tmp/h2i-data -name train.csv | head -1)" $(TRAIN_CSV)
-	cp "$$(find /tmp/h2i-data -name test.csv  | head -1)" $(TEST_CSV)
-	find /tmp/h2i-data -name '*_projected_data_*.csv' -exec cp {} $(PROJ_DIR)/ \;
-	rm -rf /tmp/h2i-data /tmp/h2i-data.zip
+	@echo "Downloading $(ZENODO_FILE) from Zenodo ($(ZENODO_DOI))..."
+	rm -rf $(DL_DIR) && mkdir -p $(DL_DIR)
+	curl -fL "$(ZENODO_URL)" -o $(DL_DIR)/data.zip
+	unzip -q -o $(DL_DIR)/data.zip -d $(DL_DIR)/x -x '__MACOSX/*'
+	@test -n "$$(find $(DL_DIR)/x -name train.csv)" -a -n "$$(find $(DL_DIR)/x -name test.csv)" \
+		|| { echo "train.csv / test.csv not found in $(ZENODO_FILE)" >&2; exit 1; }
+	cp "$$(find $(DL_DIR)/x -name train.csv | head -1)" $(TRAIN_CSV)
+	cp "$$(find $(DL_DIR)/x -name test.csv  | head -1)" $(TEST_CSV)
+	find $(DL_DIR)/x -name '*_projected_data_*.csv' ! -name '._*' -exec cp {} $(PROJ_DIR)/ \;
+	rm -rf $(DL_DIR)
 	@echo "Dataset ready: $(PROC_DIR)/ (sequences) and $(PROJ_DIR)/ (projections)"
 
 # ── Shared preprocessing ─────────────────────────────────────────────────────
@@ -81,7 +102,7 @@ $(PROC_DIR)/stage2_varB_atomics.pkl: $(TRAIN_CSV)
 	$(PYTHON) scripts/prepare_sequences.py \
 		--data-csv $(TRAIN_CSV) --test-data-csv $(TEST_CSV) \
 		--proj-dir $(PROJ_DIR) --output-dir $(PROC_DIR) \
-		--n-sessions 2000 --seed 42
+		--n-sessions $(N_SESSIONS) --seed 42
 
 # ── Table 1: atomic + online multi-task classification ───────────────────────
 # Trains both Stage 1 models (XGBoost summary, BiGRU temporal) and both Stage 2
@@ -94,29 +115,34 @@ table1: features sequences
 	$(MAKE) _stage2 SCHEME=coarse
 	$(MAKE) evaluate
 
-# Stage 1: LOSO CV + full-train + held-out test, one label scheme.
+# Stage 1, one label scheme: nested leave-one-dataset-out chooses the epoch /
+# boosting budget on the three development datasets, then a fresh fit on all
+# three for that budget is evaluated once on the held-out recipes source.
 _stage1:
 	@mkdir -p $(CKPT_DIR)
 	$(PYTHON) scripts/train_stage1_xgboost.py \
 		--data $(PROC_DIR)/train_summary.pkl --test-data $(PROC_DIR)/test_summary.pkl \
 		--mode both --save-model $(CKPT_DIR)/ --seed 42 \
-		--label-scheme $(SCHEME) --normalize $(NORM)
+		--label-scheme $(SCHEME) --normalize $(NORM) --n-estimators $(XGB_N_EST)
 	$(PYTHON) scripts/train_stage1_bigru.py \
 		--data $(PROC_DIR)/train_temporal.pkl --test-data $(PROC_DIR)/test_temporal.pkl \
 		--mode both --save-model $(CKPT_DIR)/ --seed 42 \
-		--label-scheme $(SCHEME) --normalize $(NORM)
+		--label-scheme $(SCHEME) --normalize $(NORM) --epochs $(BIGRU_EPOCHS)
 
 # Stage 2: UniGRU-CRF, Variant A (log-level) + Variant B (feature-level).
+# Stage 2 still uses LOSO early stopping and the median best epoch.
 _stage2:
 	@mkdir -p $(CKPT_DIR)
 	$(PYTHON) scripts/train_stage2_unigru.py --variant A --data-dir $(PROC_DIR) \
 		--test-data $(PROC_DIR)/test_stage2_variantA.pkl --mode both \
 		--save-model $(CKPT_DIR)/ --seed 42 --label-scheme $(SCHEME) --normalize $(NORM) \
-		--dropout $(S2_DROPOUT) --weight-decay $(S2_WD) --decay $(S2_DECAY)
+		--dropout $(S2_DROPOUT) --weight-decay $(S2_WD) --decay $(S2_DECAY) \
+		--epochs $(S2_EPOCHS) --n-sessions $(N_SESSIONS)
 	$(PYTHON) scripts/train_stage2_unigru.py --variant B --data-dir $(PROC_DIR) \
 		--test-data $(PROC_DIR)/test_stage2_variantB.pkl --mode both \
 		--save-model $(CKPT_DIR)/ --seed 42 --label-scheme $(SCHEME) --normalize $(NORM) \
-		--dropout $(S2_DROPOUT) --weight-decay $(S2_WD) --decay $(S2_DECAY)
+		--dropout $(S2_DROPOUT) --weight-decay $(S2_WD) --decay $(S2_DECAY) \
+		--epochs $(S2_EPOCHS) --n-sessions $(N_SESSIONS)
 
 evaluate:
 	@mkdir -p $(FIG_DIR)
@@ -133,9 +159,11 @@ table2: features
 
 _ablate:
 	$(PYTHON) scripts/run_ablations.py --model xgboost --mode ablation \
+		--data-dir $(PROC_DIR) --train-args='--n-estimators $(XGB_N_EST)' \
 		--label-scheme $(SCHEME) --normalize $(NORM) --seeds $(SEEDS) \
 		--out $(RES_DIR)/ablate_xgboost_$(SCHEME)_$(NORM).md
 	$(PYTHON) scripts/run_ablations.py --model bigru --mode all \
+		--data-dir $(PROC_DIR) --train-args='--epochs $(BIGRU_EPOCHS)' \
 		--label-scheme $(SCHEME) --normalize $(NORM) --seeds $(SEEDS) \
 		--out $(RES_DIR)/ablate_bigru_$(SCHEME)_$(NORM).md
 
@@ -145,7 +173,8 @@ figures: fig-confusion fig-dataset fig-composition
 # Per-model confusion matrices (needs Stage 1/2 checkpoints — run `make table1` first).
 fig-confusion:
 	@mkdir -p $(FIG_DIR)
-	$(PYTHON) scripts/plot_confusion.py --out $(FIG_DIR)/confusion_matrices
+	$(PYTHON) scripts/plot_confusion.py --ckpt-dir $(CKPT_DIR) \
+		--out $(FIG_DIR)/confusion_matrices
 
 # Dataset composition summary (task / dataset / projection counts, sequence lengths).
 fig-dataset: $(TRAIN_CSV)
@@ -159,6 +188,29 @@ fig-composition: sequences
 	@mkdir -p $(FIG_DIR)
 	$(PYTHON) scripts/plot_session_composition.py --data-dir $(PROC_DIR) \
 		--out $(FIG_DIR)/session_composition
+
+# ── Tests ───────────────────────────────────────────────────────────────────
+# Unit tests for the nested leave-one-dataset-out epoch selection.
+test:
+	$(PYTHON) -m unittest discover -s tests -v
+
+# ── Smoke test ──────────────────────────────────────────────────────────────
+# Runs every step of `make all` (Table 1, Table 2, figures) on a stratified
+# subsample with a few boosting rounds / epochs / sessions, writing only under
+# $(SMOKE_DIR)/. Checks that the pipeline runs end to end; the numbers mean
+# nothing. Starts from a clean $(SMOKE_DIR) each time.
+smoke: $(TRAIN_CSV)
+	rm -rf $(SMOKE_DIR)
+	$(PYTHON) scripts/make_subsample.py --train-csv $(TRAIN_CSV) --test-csv $(TEST_CSV) \
+		--out-dir $(SMOKE_DIR)/processed --per-class $(SMOKE_PER_CLASS) --seed 42
+	$(MAKE) all \
+		PROC_DIR=$(SMOKE_DIR)/processed CKPT_DIR=$(SMOKE_DIR)/checkpoints \
+		FIG_DIR=$(SMOKE_DIR)/figures RES_DIR=$(SMOKE_DIR)/results \
+		XGB_N_EST=5 BIGRU_EPOCHS=2 S2_EPOCHS=2 N_SESSIONS=12
+	@echo "Smoke test passed. Outputs in $(SMOKE_DIR)/ (numbers are not meaningful)."
+
+smoke-clean:
+	rm -rf $(SMOKE_DIR)
 
 # ── Cleanup ──────────────────────────────────────────────────────────────────
 clean:

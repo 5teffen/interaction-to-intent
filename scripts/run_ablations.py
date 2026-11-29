@@ -32,6 +32,7 @@ Examples:
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -81,7 +82,8 @@ def build_configs(model: str, mode: str) -> list[tuple[str, list[str]]]:
 
 def run_config(python: str, script: str, data: str, label_scheme: str,
                normalize: str, extra_args: list[str], seed: int,
-               json_path: Path, dry_run: bool = False) -> dict | None:
+               json_path: Path, dry_run: bool = False,
+               train_args: list[str] | None = None) -> dict | None:
     """Run one CV config at one seed; return the parsed cv-json (or None)."""
     cmd = [
         python, script,
@@ -91,6 +93,7 @@ def run_config(python: str, script: str, data: str, label_scheme: str,
         "--normalize", normalize,
         "--seed", str(seed),
         "--cv-json", str(json_path),
+        *(train_args or []),
         *extra_args,
     ]
     if dry_run:
@@ -205,6 +208,9 @@ def main():
     p.add_argument("--metric", default="f1_macro",
                    choices=["f1_macro", "accuracy", "f1_weighted"])
     p.add_argument("--out", default=None, help="Markdown table path (JSON sidecar alongside)")
+    p.add_argument("--train-args", default="",
+                   help="Extra flags passed to every training run, e.g. "
+                        "--train-args='--epochs 2' (used by `make smoke`)")
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
@@ -240,6 +246,7 @@ def main():
             r = run_config(
                 args.python, script, data, args.label_scheme,
                 args.normalize, extra, seed, jp, dry_run=args.dry_run,
+                train_args=shlex.split(args.train_args),
             )
             if r is not None:
                 r["seed"] = seed

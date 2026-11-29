@@ -3,7 +3,7 @@
 import torch
 import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
-from TorchCRF import CRF
+from torchcrf import CRF  # pip package: pytorch-crf
 
 import numpy as np
 

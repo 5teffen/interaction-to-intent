@@ -3,21 +3,24 @@ Stage 1: BiGRU on Temporal Features
 ====================================
 Sequence-level classification using per-timestep feature trajectories.
 
+The epoch budget is chosen by nested leave-one-dataset-out on the three
+development datasets. `--epochs` is the common maximum every curve is run
+to. Validation macro-F1 is recorded and never used to stop training or to
+change the learning rate (the rate stays constant, so a checkpoint at epoch
+E matches a fresh run of E epochs).
+
 Modes:
-    cv    — LOSO cross-validation only (default)
-    full  — Refit on all training data, evaluate on test
-    both  — CV then full (uses median best_epoch from CV)
+    cv    — nested selection only; writes outer scores and the final epoch
+    full  — fresh fit on all development datasets, then one test evaluation
+    both  — cv, then the fresh fit for the epoch those development curves chose
 
 Usage:
-    # LOSO cross-validation
     python train_stage1_bigru.py --data train_temporal.pkl --save-model checkpoints/
 
-    # Full training from CV checkpoint
     python train_stage1_bigru.py --data train_temporal.pkl --mode full \
         --test-data test_temporal.pkl --cv-checkpoint checkpoints/bigru_loso_cv.pkl \
         --save-model checkpoints/
 
-    # Both in one run
     python train_stage1_bigru.py --data train_temporal.pkl --mode both \
         --test-data test_temporal.pkl --save-model checkpoints/
 """
@@ -26,7 +29,6 @@ import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import argparse
-import json
 import pickle
 import sys
 import numpy as np
@@ -42,9 +44,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from sklearn.metrics import (
-    accuracy_score, f1_score, classification_report, confusion_matrix,
-)
+from sklearn.metrics import classification_report, confusion_matrix
 
 import src.constants as C
 from src.constants import N_CLASSES, TASK_SHORT, TASK_LABEL_MAP, TRAIN_DATASETS
@@ -58,10 +58,10 @@ from src.datasets import (
     compute_feature_stats, normalize_sequences, normalize_sequences_per_source,
 )
 from src.training import (
-    loso_splits, print_loso_summary, save_cv_checkpoint,
-    save_test_epoch_log, resolve_n_epochs, write_cv_json, save_test_results,
+    print_loso_summary, save_cv_checkpoint, resolve_n_epochs, write_cv_json,
+    save_test_results, run_nested_lodo, macro_f1, classification_metrics,
 )
-from src.metrics import agreement_scores, metric_bundle, format_bundle
+from src.metrics import metric_bundle, format_bundle
 
 
 # ── Training / Evaluation helpers ────────────────────────────────────────────
@@ -94,147 +94,159 @@ def evaluate(model, loader, device):
     return np.concatenate(all_preds), np.concatenate(all_true)
 
 
-# ── LOSO Cross-Validation ────────────────────────────────────────────────────
+# ── Nested leave-one-dataset-out ─────────────────────────────────────────────
 
-def run_loso_cv(sequences, labels, datasets, input_dim, feature_names, task_map,
-                args, device, pin_memory, num_workers):
-    folds = loso_splits(datasets, TRAIN_DATASETS)
+def _seed_run(seed: int) -> None:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
 
+
+def _subset(sequences, labels, datasets, sources):
+    """Rows whose dataset is in `sources`, in their original order."""
+    idx = np.where(np.isin(datasets, list(sources)))[0]
+    seqs = [sequences[i] for i in idx]
+    return seqs, labels[idx], datasets[idx]
+
+
+def _normalize_split(train_seqs, train_sources, val_seqs, val_sources, mode):
+    """Fit normalization on the training sequences only."""
+    if mode == "per-source":
+        return (
+            normalize_sequences_per_source(train_seqs, train_sources),
+            normalize_sequences_per_source(val_seqs, val_sources),
+        )
+    mean, std = compute_feature_stats(train_seqs)
+    return (
+        normalize_sequences(train_seqs, mean, std),
+        normalize_sequences(val_seqs, mean, std),
+    )
+
+
+def _make_model(args, input_dim, device):
+    cls = BiGRUAttentionClassifier if args.attention else BiGRUClassifier
+    return cls(
+        input_dim=input_dim, hidden_dim=args.hidden_dim,
+        num_classes=N_CLASSES, dropout=args.dropout,
+    ).to(device)
+
+
+def run_nested_cv(sequences, labels, datasets, input_dim, feature_names, task_map,
+                  args, device, pin_memory, num_workers):
+    """
+    Six one-dataset runs choose the outer checkpoints. Three two-dataset runs,
+    trained to the same maximum, supply those checkpoints and the curves that
+    choose the final epoch. Learning rate is constant.
+    """
     model_variant = "BiGRU+Attn" if args.attention else "BiGRU"
-    print(f"\n{'='*70}")
-    print(f"  LOSO Cross-Validation ({len(folds)} folds) | {model_variant}")
-    print(f"{'='*70}")
+    print(f"\n  Model: {model_variant}  |  common maximum: {args.epochs} epochs")
+    print("  Learning rate is constant. Validation macro-F1 is recorded only.")
 
-    def make_model():
-        cls = BiGRUAttentionClassifier if args.attention else BiGRUClassifier
-        return cls(
-            input_dim=input_dim, hidden_dim=args.hidden_dim,
-            num_classes=N_CLASSES, dropout=args.dropout,
-        ).to(device)
+    def fit_run(train_sources, val_source, capture_epoch):
+        _seed_run(args.seed)
+        train_seqs, train_labels, train_src = _subset(
+            sequences, labels, datasets, train_sources,
+        )
+        val_seqs, val_labels, val_src = _subset(
+            sequences, labels, datasets, [val_source],
+        )
+        if len(train_seqs) == 0 or len(val_seqs) == 0:
+            raise ValueError(
+                f"empty split train={list(train_sources)} val={val_source}"
+            )
+        print(f"      n_train={len(train_seqs)}  n_val={len(val_seqs)}  "
+              f"val labels={dict(Counter(val_labels))}")
 
-    fold_results = []
-    agg_true_list, agg_pred_list = [], []
-
-    for train_idx, val_idx, held_out in folds:
-        print(f"\n  -- Fold: hold out '{held_out}' --")
-
-        train_seqs = [sequences[i] for i in train_idx]
-        val_seqs = [sequences[i] for i in val_idx]
-        train_labels = labels[train_idx]
-        val_labels = labels[val_idx]
-
-        train_sources = np.unique(datasets[train_idx])
-        print(f"    Train: {len(train_idx)} seqs from {list(train_sources)}  "
-              f"Val: {len(val_idx)} seqs from [{held_out}]")
-        print(f"    Val label dist: {dict(Counter(val_labels))}")
-
-        if args.normalize == "per-source":
-            train_seqs_norm = normalize_sequences_per_source(train_seqs, datasets[train_idx])
-            val_seqs_norm = normalize_sequences_per_source(val_seqs, datasets[val_idx])
-        else:
-            mean, std = compute_feature_stats(train_seqs)
-            train_seqs_norm = normalize_sequences(train_seqs, mean, std)
-            val_seqs_norm = normalize_sequences(val_seqs, mean, std)
-
+        train_norm, val_norm = _normalize_split(
+            train_seqs, train_src, val_seqs, val_src, args.normalize,
+        )
         if args.augment > 0:
             train_dataset = AugmentableDataset(
-                train_seqs_norm, train_labels, augment_min_frac=args.augment,
+                train_norm, train_labels, augment_min_frac=args.augment,
             )
         else:
-            train_dataset = HoverSequenceDataset(train_seqs_norm, train_labels)
-        val_dataset = HoverSequenceDataset(val_seqs_norm, val_labels)
-
+            train_dataset = HoverSequenceDataset(train_norm, train_labels)
+        val_dataset = HoverSequenceDataset(val_norm, val_labels)
         train_loader = DataLoader(
             train_dataset, batch_size=args.batch_size, shuffle=True,
             collate_fn=collate_fn, num_workers=num_workers, pin_memory=pin_memory,
         )
+        # A dedicated generator keeps the per-epoch validation pass from
+        # drawing on the global torch RNG (every DataLoader iterator draws a
+        # base seed). Without it, scoring each epoch would shift the shuffle
+        # and dropout streams, and the epoch-E checkpoint would no longer
+        # match a fresh E-epoch run.
         val_loader = DataLoader(
             val_dataset, batch_size=args.batch_size, shuffle=False,
             collate_fn=collate_fn, num_workers=num_workers, pin_memory=pin_memory,
+            generator=torch.Generator(),
         )
 
         class_counts = np.bincount(train_labels, minlength=N_CLASSES).astype(np.float32)
         class_counts[class_counts == 0] = 1.0
         class_weights = len(train_labels) / (N_CLASSES * class_counts)
-        class_weights_tensor = torch.tensor(class_weights, dtype=torch.float32).to(device)
-
-        model = make_model()
+        criterion = nn.CrossEntropyLoss(
+            weight=torch.tensor(class_weights, dtype=torch.float32, device=device),
+        )
+        model = _make_model(args, input_dim, device)
         optimizer = torch.optim.Adam(
             model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
         )
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="max", factor=0.5, patience=5,
-        )
-        criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
 
-        best_f1, best_state, patience_counter, best_epoch = -1, None, 0, 0
+        curve = []
+        captured = None
+        max_epochs = args.epochs
+        if capture_epoch is not None and not (1 <= capture_epoch <= max_epochs):
+            raise ValueError(
+                f"capture_epoch {capture_epoch} is outside 1..{max_epochs}"
+            )
 
-        for epoch in range(args.epochs):
+        for epoch in range(max_epochs):
             if args.augment > 0:
                 train_dataset.train_mode()
             train_loss = train_one_epoch(model, train_loader, optimizer, criterion, device)
             preds, true = evaluate(model, val_loader, device)
-            f1_m = f1_score(true, preds, average="macro")
-            scheduler.step(f1_m)
+            f1_m = macro_f1(true, preds, N_CLASSES)
+            curve.append(f1_m)
+            step = epoch + 1
+            if capture_epoch is not None and step == capture_epoch:
+                captured = (true, preds)
+            if step % 10 == 0 or step == max_epochs or step == capture_epoch:
+                print(f"      epoch {step:3d}/{max_epochs}: "
+                      f"loss={train_loss:.4f}  val_macro_f1={f1_m:.4f}",
+                      flush=True)
 
-            if f1_m > best_f1:
-                best_f1 = f1_m
-                best_state = {k: v.clone() for k, v in model.state_dict().items()}
-                patience_counter = 0
-                best_epoch = epoch + 1
-            else:
-                patience_counter += 1
+        out = {"curve": curve, "n_train": len(train_labels), "n_val": len(val_labels)}
+        if capture_epoch is not None:
+            if captured is None:
+                raise RuntimeError(f"epoch {capture_epoch} was not captured")
+            true, preds = captured
+            out["y_true"] = true
+            out["y_pred"] = preds
+            out["metrics"] = classification_metrics(true, preds, N_CLASSES)
+        return out
 
-            if (epoch + 1) % 10 == 0 or patience_counter >= args.patience:
-                acc = accuracy_score(true, preds)
-                print(f"    Epoch {epoch+1:3d}: loss={train_loss:.4f}  acc={acc:.4f}  "
-                      f"f1_macro={f1_m:.4f}  best_f1={best_f1:.4f}  "
-                      f"lr={optimizer.param_groups[0]['lr']:.6f}")
-
-            if patience_counter >= args.patience:
-                print(f"    Early stop at epoch {epoch+1}")
-                break
-
-        model.load_state_dict(best_state)
-        preds, true = evaluate(model, val_loader, device)
-        acc = accuracy_score(true, preds)
-        f1_m = f1_score(true, preds, average="macro")
-        f1_w = f1_score(true, preds, average="weighted")
-        agr = agreement_scores(true, preds)
-
-        print(f"    Best: acc={acc:.4f}  f1_macro={f1_m:.4f}  f1_weighted={f1_w:.4f}  "
-              f"mcc={agr['mcc']:.4f}  kappa={agr['kappa']:.4f}  epoch={best_epoch}")
-
-        fold_results.append({
-            "held_out_source": held_out,
-            "accuracy": float(acc),
-            "f1_macro": float(f1_m),
-            "f1_weighted": float(f1_w),
-            "mcc": agr["mcc"],
-            "kappa": agr["kappa"],
-            "best_epoch": best_epoch,
-            "n_train": len(train_idx),
-            "n_val": len(val_idx),
-            "confusion_matrix": confusion_matrix(
-                true, preds, labels=list(range(N_CLASSES))).tolist(),
-        })
-        agg_true_list.append(true)
-        agg_pred_list.append(preds)
+    result = run_nested_lodo(list(TRAIN_DATASETS), fit_run)
+    fold_results = result["fold_results"]
+    selection = result["selection"]
 
     print_loso_summary(fold_results,
                        ["accuracy", "f1_macro", "f1_weighted", "mcc", "kappa"])
+    print(f"\n  Fresh-fit epoch (mean of the two-dataset curves): "
+          f"{selection['final_epoch']}")
 
-    agg_true = np.concatenate(agg_true_list)
-    agg_pred = np.concatenate(agg_pred_list)
-    bundle = metric_bundle(agg_true, agg_pred, n_classes=N_CLASSES, n_boot=2000)
-    print(f"\n  Chance-corrected agreement (aggregated, 95% bootstrap CI):")
+    bundle = metric_bundle(
+        result["y_true"], result["y_pred"], n_classes=N_CLASSES, n_boot=2000,
+    )
+    print(f"\n  Chance-corrected agreement (outer checkpoints, 95% bootstrap CI):")
     print(f"    {format_bundle(bundle, keys=['mcc', 'kappa', 'balanced_accuracy'])}")
 
     target_names = [TASK_LABEL_MAP[i] for i in range(N_CLASSES)]
-    print(f"\n  Classification Report (all folds aggregated):")
-    print(classification_report(agg_true, agg_pred, target_names=target_names, digits=4))
+    print(f"\n  Classification Report (outer checkpoints aggregated):")
+    print(classification_report(
+        result["y_true"], result["y_pred"], target_names=target_names, digits=4,
+    ))
 
-    cm = confusion_matrix(agg_true, agg_pred)
+    cm = confusion_matrix(result["y_true"], result["y_pred"])
     print("  Confusion Matrix:")
     print(f"  {'':>10s}  " + "  ".join(f"{s:>7s}" for s in TASK_SHORT))
     for i, row in enumerate(cm):
@@ -250,12 +262,13 @@ def run_loso_cv(sequences, labels, datasets, input_dim, feature_names, task_map,
             "input_dim": input_dim, "hidden_dim": args.hidden_dim,
             "num_classes": N_CLASSES, "dropout": args.dropout,
             "attention": args.attention,
+            "lr_schedule": "constant",
         }, extra={
             "feature_names": feature_names,
             "task_label_map": task_map,
-        })
+        }, selection=selection)
 
-    return fold_results
+    return fold_results, selection
 
 
 # ── Full Training + Test Evaluation ──────────────────────────────────────────
@@ -268,11 +281,11 @@ def run_full_training(sequences, labels, train_sources, n_epochs, test_data,
     print(f"  Full Training | {model_variant} | epochs={n_epochs}")
     print(f"{'='*70}")
 
-    # Train on ALL training sources for the LOSO median epoch. That median was
-    # chosen on held-out *sources*, so it is the cross-source-aligned stopping
-    # rule for the unseen test source. An internal within-source val split is
-    # deliberately avoided: it optimizes within-source fit, which diverges from
-    # cross-source generalization (the test objective).
+    # Fresh fit on every development dataset, for the epoch chosen from the
+    # two-dataset development curves. Constant learning rate, matching the
+    # runs that produced those curves. The test set is scored once, after
+    # this loop, and is not used to train or to choose the epoch.
+    _seed_run(args.seed)
     if args.normalize == "per-source":
         mean, std = None, None
         all_seqs_norm = normalize_sequences_per_source(sequences, train_sources)
@@ -280,7 +293,13 @@ def run_full_training(sequences, labels, train_sources, n_epochs, test_data,
         mean, std = compute_feature_stats(sequences)
         all_seqs_norm = normalize_sequences(sequences, mean, std)
 
-    train_dataset = HoverSequenceDataset(all_seqs_norm, labels)
+    # Same training data pipeline as the nested runs that chose n_epochs.
+    if args.augment > 0:
+        train_dataset = AugmentableDataset(
+            all_seqs_norm, labels, augment_min_frac=args.augment,
+        )
+    else:
+        train_dataset = HoverSequenceDataset(all_seqs_norm, labels)
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size, shuffle=True,
         collate_fn=collate_fn, num_workers=num_workers, pin_memory=pin_memory,
@@ -314,45 +333,23 @@ def run_full_training(sequences, labels, train_sources, n_epochs, test_data,
     optimizer = torch.optim.Adam(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
     criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
 
-    test_epoch_log = []
-
     for epoch in range(n_epochs):
+        if args.augment > 0:
+            train_dataset.train_mode()
         train_loss = train_one_epoch(model, train_loader, optimizer, criterion, device)
-        scheduler.step()
-
-        log_line = f"    Epoch {epoch+1:3d}/{n_epochs}: loss={train_loss:.4f}"
-
-        # Test metrics are logged per epoch for inspection only; they never
-        # influence training or model selection (no best-restore on test).
-        if test_loader is not None:
-            preds, true = evaluate(model, test_loader, device)
-            test_acc = accuracy_score(true, preds)
-            test_f1 = f1_score(true, preds, average="macro")
-            test_epoch_log.append({
-                "epoch": epoch + 1,
-                "test_accuracy": float(test_acc),
-                "test_f1_macro": float(test_f1),
-            })
-            log_line += f"  test_acc={test_acc:.4f}  test_f1={test_f1:.4f}"
-
-        log_line += f"  lr={optimizer.param_groups[0]['lr']:.6f}"
         if (epoch + 1) % 5 == 0 or epoch == 0 or epoch == n_epochs - 1:
-            print(log_line, flush=True)
+            print(f"    Epoch {epoch+1:3d}/{n_epochs}: loss={train_loss:.4f}  "
+                  f"lr={optimizer.param_groups[0]['lr']:.6f}", flush=True)
 
-    # Save per-epoch test log
-    if test_epoch_log and args.save_model:
-        suffix = "_attn" if args.attention else ""
-        save_test_epoch_log(test_epoch_log, f"bigru_{args.label_scheme}{suffix}", args.save_model)
-
-    # Final test evaluation
+    # One evaluation on the test dataset, after training has finished.
     if test_loader is not None:
         preds, true = evaluate(model, test_loader, device)
-        acc = accuracy_score(true, preds)
-        f1_m = f1_score(true, preds, average="macro")
-        f1_w = f1_score(true, preds, average="weighted")
+        scored = classification_metrics(true, preds, N_CLASSES)
+        acc = scored["accuracy"]
+        f1_m = scored["f1_macro"]
+        f1_w = scored["f1_weighted"]
 
         bundle = metric_bundle(true, preds, n_classes=N_CLASSES, n_boot=2000)
         print(f"\n  Final Test Results:")
@@ -408,6 +405,7 @@ def run_full_training(sequences, labels, train_sources, n_epochs, test_data,
             },
             "mode": "full",
             "n_epochs": n_epochs,
+            "lr_schedule": "constant",
         }
         torch.save(save_obj, save_path)
         print(f"  Saved model to {save_path}")
@@ -422,7 +420,8 @@ def main():
     parser.add_argument("--test-data", type=str, default=None,
                         help="Path to test_temporal.pkl (required for full mode)")
     parser.add_argument("--mode", choices=["cv", "full", "both"], default="cv",
-                        help="cv=LOSO only, full=refit+test, both=CV then full")
+                        help="cv=nested epoch selection, full=fresh fit+one test "
+                             "eval, both=selection then the fresh fit")
     parser.add_argument("--save-model", type=str, default=None,
                         help="Directory to save checkpoints")
     parser.add_argument("--cv-checkpoint", type=str, default=None,
@@ -434,10 +433,11 @@ def main():
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--epochs", type=int, default=100,
-                        help="Max epochs per fold (CV mode)")
+    parser.add_argument("--epochs", type=int, default=50,
+                        help="Common maximum epoch. Every inner and development "
+                             "run trains for this many epochs.")
     parser.add_argument("--patience", type=int, default=15,
-                        help="Early stopping patience")
+                        help="Unused. Epochs are not chosen by early stopping.")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
 
@@ -533,9 +533,10 @@ def main():
     print(f"  Sources: {dict(Counter(datasets))}")
 
     fold_results = None
+    selection = None
 
     if args.mode in ("cv", "both"):
-        fold_results = run_loso_cv(
+        fold_results, selection = run_nested_cv(
             sequences, labels, datasets, input_dim, feature_names, task_map,
             args, device, pin_memory, num_workers,
         )
@@ -549,11 +550,13 @@ def main():
                     "drop_group": args.drop_group, "keep_only": args.keep_only,
                     "shuffle_time": args.shuffle_time,
                 },
+                selection=selection,
             )
 
     if args.mode in ("full", "both"):
-        n_epochs = resolve_n_epochs(args, fold_results)
-        print(f"\n  Using n_epochs={n_epochs} for full training")
+        n_epochs = resolve_n_epochs(args, fold_results, selection=selection)
+        print(f"\n  Using n_epochs={n_epochs} for the fresh fit on all "
+              f"development datasets")
 
         test_data = None
         if args.test_data:
