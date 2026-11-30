@@ -30,12 +30,13 @@ stage2:
 
 training:
   seed: 12
-  # Stage 1 chooses the epoch / boosting budget by nested leave-one-dataset-out
-  # on macro-F1 across basketball, pokemon, and weather. `--epochs` and
+  # Stage 1 and Stage 2 choose the epoch / boosting budget by nested
+  # leave-one-dataset-out on macro-F1 (timestep macro-F1 for Stage 2) across
+  # basketball, pokemon, and weather. `--epochs` and
   # `--n-estimators` are the common maximum those curves are run to, not the
   # budget itself. The recipes model is a fresh fit for the epoch chosen from
-  # the three two-dataset curves, then evaluated once. Stage 2 still
-  # early-stops on its held-out source.
+  # the three two-dataset curves, then evaluated once. Learning rate is
+  # constant and nothing early-stops; `patience` below is unused.
   early_stopping_metric: f1_macro
 
   xgboost:

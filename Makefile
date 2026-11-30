@@ -130,7 +130,8 @@ _stage1:
 		--label-scheme $(SCHEME) --normalize $(NORM) --epochs $(BIGRU_EPOCHS)
 
 # Stage 2: UniGRU-CRF, Variant A (log-level) + Variant B (feature-level).
-# Stage 2 still uses LOSO early stopping and the median best epoch.
+# Same nested leave-one-dataset-out epoch selection as Stage 1, on timestep
+# macro-F1, then a fresh constant-LR fit evaluated once on recipes.
 _stage2:
 	@mkdir -p $(CKPT_DIR)
 	$(PYTHON) scripts/train_stage2_unigru.py --variant A --data-dir $(PROC_DIR) \

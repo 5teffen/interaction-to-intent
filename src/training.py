@@ -131,13 +131,14 @@ def classification_metrics(y_true, y_pred, n_classes: int) -> dict:
     }
 
 
-def run_nested_lodo(sources: list[str], fit_run) -> dict:
+def run_nested_lodo(sources: list[str], fit_run, metric: str = "f1_macro") -> dict:
     """
     Run nested leave-one-dataset-out and choose the final training budget.
 
     `fit_run(train_sources, val_source, capture_epoch) -> dict` trains on
     `train_sources` for the common maximum and returns `curve`, the validation
-    macro-F1 after every epoch. It must not use `val_source` to stop, to pick
+    score named by `metric` after every epoch (macro-F1 by default; Stage 2
+    passes its timestep macro-F1, `ts_f1_macro`). It must not use `val_source` to stop, to pick
     a checkpoint, or to change the learning-rate schedule.
 
     `capture_epoch` is None for an inner run. For an outer refit it is the
@@ -198,7 +199,7 @@ def run_nested_lodo(sources: list[str], fit_run) -> dict:
             for (train_src, val_src), curve in zip(fold["inner_runs"], curves)
         )
         print(f"    Selected epoch {epoch} "
-              f"(mean macro-F1 {mean_curve[epoch - 1]:.4f}; {detail})")
+              f"(mean {metric} {mean_curve[epoch - 1]:.4f}; {detail})")
 
         if outer in refit:
             raise ValueError(f"refit for {outer} includes the outer dataset")
@@ -216,11 +217,13 @@ def run_nested_lodo(sources: list[str], fit_run) -> dict:
         for required in ("metrics", "y_true", "y_pred", "n_train", "n_val"):
             if required not in result:
                 raise KeyError(f"refit on {refit} did not return {required!r}")
-        reported = float(result["metrics"]["f1_macro"])
+        if metric not in result["metrics"]:
+            raise KeyError(f"refit on {refit} returned no {metric!r} metric")
+        reported = float(result["metrics"][metric])
         recorded = dev_curve[epoch - 1]
         if abs(reported - recorded) > 1e-6:
             raise RuntimeError(
-                f"{outer} checkpoint macro-F1 {reported:.6f} does not match "
+                f"{outer} checkpoint {metric} {reported:.6f} does not match "
                 f"the development curve at epoch {epoch} ({recorded:.6f}). "
                 "The reported score has to be that checkpoint, not a "
                 "checkpoint chosen from the outer dataset."
@@ -237,9 +240,9 @@ def run_nested_lodo(sources: list[str], fit_run) -> dict:
         })
         y_true_parts.append(np.asarray(result["y_true"]))
         y_pred_parts.append(np.asarray(result["y_pred"]))
-        print(f"    Outer {outer} @ epoch {epoch}: "
-              f"macro-F1 {reported:.4f}  "
-              f"acc {float(result['metrics']['accuracy']):.4f}")
+        acc = result["metrics"].get("accuracy", result["metrics"].get("ts_accuracy"))
+        acc_s = f"  acc {float(acc):.4f}" if acc is not None else ""
+        print(f"    Outer {outer} @ epoch {epoch}: {metric} {reported:.4f}{acc_s}")
 
     if max_epochs is None:
         raise RuntimeError("no validation curves were recorded")
@@ -255,10 +258,11 @@ def run_nested_lodo(sources: list[str], fit_run) -> dict:
 
     selection = {
         "name": "nested_leave_one_dataset_out",
+        "metric": metric,
         "max_epochs": int(max_epochs),
         "outer_epochs": outer_epochs,
         "final_epoch": int(final_epoch),
-        "final_epoch_mean_macro_f1": float(mean_dev[final_epoch - 1]),
+        "final_epoch_mean_score": float(mean_dev[final_epoch - 1]),
         "development_curves": development_curves,
         "inner_curves": inner_curves,
         "mean_development_curve": [float(x) for x in mean_dev],

@@ -6,10 +6,16 @@ Predicts the active atomic task at each timestep of a composed exploration sessi
 Supports Variant A (24-dim, raw concatenation — per-source pre-composed)
 and Variant B (15-dim, feature stitching — composed on-the-fly from atomics).
 
+The epoch budget is chosen by nested leave-one-dataset-out on the three
+development datasets, exactly as in Stage 1 (src.training.run_nested_lodo),
+selecting on validation timestep macro-F1 with a constant learning rate and
+no early stopping. The recipes test set is scored once, after a fresh fit on
+all three development datasets for the chosen epoch.
+
 Modes:
-    cv    — LOSO cross-validation only (default)
-    full  — Refit on all training data, evaluate on test
-    both  — CV then full (uses median best_epoch from CV)
+    cv    — nested selection only; writes outer scores and the final epoch
+    full  — fresh fit for a given/selected epoch, then one test evaluation
+    both  — cv then full
 
 Usage:
     # LOSO CV on Variant A
@@ -69,10 +75,20 @@ from src.metrics import (
 )
 from src.compose import stitch_feature_matrices, generate_sessions_any
 from src.training import (
-    print_loso_summary, save_cv_checkpoint,
+    print_loso_summary, save_cv_checkpoint, run_nested_lodo,
     save_test_epoch_log, resolve_n_epochs, write_cv_json, save_test_results,
     decay_cumulative,
 )
+
+
+# Score recorded every epoch on the validation source and averaged across runs
+# to choose the epoch. Same definition as `ts_f1_macro` in the reported metrics.
+SELECTION_METRIC = "ts_f1_macro"
+
+
+def _ts_macro_f1(true_list, preds_list) -> float:
+    return float(f1_score(np.concatenate(true_list), np.concatenate(preds_list),
+                          average="macro"))
 
 
 def _cumulative_indices():
@@ -122,8 +138,9 @@ def _normalize_split(seqs, sources, args, variant):
     return normalize_sequences(seqs, mean, std), mean, std
 
 
-def _save_cv_progress(args, variant, fold_results, input_dim, feature_names, task_map):
-    """Write the LOSO CV checkpoint with current fold_results (called per fold)."""
+def _save_cv_progress(args, variant, fold_results, input_dim, feature_names, task_map,
+                      selection=None):
+    """Write the nested-LOSO CV checkpoint (fold results + epoch selection)."""
     save_dir = Path(args.save_model)
     save_dir.mkdir(parents=True, exist_ok=True)
     date_str = datetime.now().strftime("%Y%m%d")
@@ -134,8 +151,8 @@ def _save_cv_progress(args, variant, fold_results, input_dim, feature_names, tas
     }, extra={
         "variant": variant, "feature_names": feature_names,
         "task_label_map": task_map, "label_scheme": args.label_scheme,
-        "normalize": args.normalize,
-    })
+        "normalize": args.normalize, "lr_schedule": "constant",
+    }, selection=selection)
 
 
 def _save_full_model(args, variant, model, mean, std, feature_names, task_map,
@@ -196,7 +213,7 @@ def _compute_all_metrics(preds_list, true_list, boundary_tolerance=3):
     preds_flat = np.concatenate(preds_list)
     true_flat = np.concatenate(true_list)
     ts_acc = accuracy_score(true_flat, preds_flat)
-    ts_f1_m = f1_score(true_flat, preds_flat, average="macro")
+    ts_f1_m = _ts_macro_f1(true_list, preds_list)
     ts_f1_w = f1_score(true_flat, preds_flat, average="weighted")
     seg_f1 = compute_segment_f1(true_list, preds_list, n_classes=N_CLASSES)
     bnd = compute_boundary_f1(true_list, preds_list, tolerance=boundary_tolerance)
@@ -249,15 +266,10 @@ def compose_sessions_from_atomics(
     return sequences, labels
 
 
-# ── LOSO Cross-Validation ────────────────────────────────────────────────────
+# ── Nested leave-one-dataset-out ─────────────────────────────────────────────
 
-def run_loso_cv(variant, data_dir, args, scheme, device, pin_memory, num_workers):
-    model_name = "UniGRU+CRF"
-    print(f"\n{'='*70}")
-    print(f"  LOSO Cross-Validation (3 folds) | {model_name} | Variant {variant}")
-    print(f"{'='*70}")
-
-    task_map = scheme["label_map"]
+def _load_cv_data(variant, data_dir, args, scheme):
+    """Load and label-remap the development data once for every nested run."""
     if variant == "A":
         source_data = load_variant_a_per_source(data_dir)
         if not source_data:
@@ -275,188 +287,187 @@ def run_loso_cv(variant, data_dir, args, scheme, device, pin_memory, num_workers
             for src in source_data:
                 source_data[src]["sequences"] = decay_cumulative(
                     source_data[src]["sequences"], cum_idx, args.decay)
-    else:
-        atomics = load_variant_b_atomics(data_dir)
-        input_dim = atomics["sequences"][0].shape[1]
-        feature_names = atomics["feature_names"]
-        # Remap atomic (scalar) labels before composing sessions.
-        atomics["labels"] = scheme["remap"](atomics["labels"])
-        atom_datasets = np.array([m["dataset"] for m in atomics["metadata"]])
+        return {"source_data": source_data}, input_dim, feature_names
 
-    fold_results = []
-    agg_preds_flat, agg_true_flat = [], []
+    atomics = load_variant_b_atomics(data_dir)
+    input_dim = atomics["sequences"][0].shape[1]
+    feature_names = atomics["feature_names"]
+    # Remap atomic (scalar) labels before composing sessions.
+    atomics["labels"] = scheme["remap"](atomics["labels"])
+    atomics["datasets"] = np.array([m["dataset"] for m in atomics["metadata"]])
+    return {"atomics": atomics}, input_dim, feature_names
 
-    for held_out in TRAIN_DATASETS:
-        print(f"\n  -- Fold: hold out '{held_out}' --")
-        train_sources = [s for s in TRAIN_DATASETS if s != held_out]
 
-        train_src_arr, val_src_arr = None, None
-        if variant == "A":
-            train_seqs = []
-            train_labels = []
-            train_src = []
-            for src in train_sources:
-                if src in source_data:
-                    n = len(source_data[src]["sequences"])
-                    train_seqs.extend(source_data[src]["sequences"])
-                    train_labels.extend(source_data[src]["labels"])
-                    train_src.extend([src] * n)
-            val_seqs = source_data[held_out]["sequences"]
-            val_labels = source_data[held_out]["labels"]
-            train_src_arr = np.array(train_src)
-            val_src_arr = np.array([held_out] * len(val_seqs))
-        else:
-            rng = np.random.default_rng(args.seed + TRAIN_DATASETS.index(held_out))
-            train_mask = np.isin(atom_datasets, train_sources)
-            val_mask = atom_datasets == held_out
+def _split_sessions(variant, data, train_sources, val_source, args):
+    """
+    Sessions for one nested run: train on `train_sources`, validate on
+    `val_source`. Variant A uses the pre-composed per-source sessions.
+    Variant B composes sessions from the atomics of each side separately, with
+    a generator keyed on the split, so the same split always gets the same
+    sessions and no session mixes the two sides. As in Variant A, training
+    gets n_sessions per training source and validation gets n_sessions.
+    """
+    if variant == "A":
+        sd = data["source_data"]
+        missing = [s for s in [*train_sources, val_source] if s not in sd]
+        if missing:
+            raise FileNotFoundError(f"No Variant A sessions for {missing}")
+        train_seqs, train_labels, train_src = [], [], []
+        for src in train_sources:
+            train_seqs.extend(sd[src]["sequences"])
+            train_labels.extend(sd[src]["labels"])
+            train_src.extend([src] * len(sd[src]["sequences"]))
+        val_seqs = list(sd[val_source]["sequences"])
+        val_labels = list(sd[val_source]["labels"])
+        return (train_seqs, train_labels, np.array(train_src),
+                val_seqs, val_labels, np.array([val_source] * len(val_seqs)))
 
-            train_atom_seqs = [atomics["sequences"][i] for i in np.where(train_mask)[0]]
-            train_atom_labels = [atomics["labels"][i] for i in np.where(train_mask)[0]]
-            val_atom_seqs = [atomics["sequences"][i] for i in np.where(val_mask)[0]]
-            val_atom_labels = [atomics["labels"][i] for i in np.where(val_mask)[0]]
+    atomics = data["atomics"]
+    ds = atomics["datasets"]
+    key = [args.seed,
+           *sorted(TRAIN_DATASETS.index(s) for s in train_sources),
+           10 + TRAIN_DATASETS.index(val_source)]
+    rng = np.random.default_rng(key)
+    tr_idx = np.where(np.isin(ds, list(train_sources)))[0]
+    va_idx = np.where(ds == val_source)[0]
+    train_seqs, train_labels = compose_sessions_from_atomics(
+        [atomics["sequences"][i] for i in tr_idx],
+        [atomics["labels"][i] for i in tr_idx],
+        args.n_sessions * len(train_sources), args.min_tasks, args.max_tasks, rng,
+    )
+    val_seqs, val_labels = compose_sessions_from_atomics(
+        [atomics["sequences"][i] for i in va_idx],
+        [atomics["labels"][i] for i in va_idx],
+        args.n_sessions, args.min_tasks, args.max_tasks, rng,
+    )
+    return train_seqs, train_labels, None, val_seqs, val_labels, None
 
-            # Match Variant A's session counts: A composes args.n_sessions PER
-            # source, so a 2-source training fold has 2 x n_sessions sessions and
-            # the held-out val source has 1 x n_sessions.
-            n_train_sessions = args.n_sessions * len(train_sources)
-            train_seqs, train_labels = compose_sessions_from_atomics(
-                train_atom_seqs, train_atom_labels,
-                n_train_sessions, args.min_tasks, args.max_tasks, rng,
-            )
-            val_seqs, val_labels = compose_sessions_from_atomics(
-                val_atom_seqs, val_atom_labels,
-                args.n_sessions, args.min_tasks, args.max_tasks, rng,
-            )
 
-        print(f"    Train: {len(train_seqs)} sessions from {train_sources}  "
-              f"Val: {len(val_seqs)} sessions from [{held_out}]", flush=True)
+def run_nested_cv(variant, data_dir, args, scheme, device, pin_memory, num_workers):
+    """
+    Nested leave-one-dataset-out, as in Stage 1. Six one-dataset runs choose
+    each outer dataset's epoch; three two-dataset runs, trained to the same
+    maximum, supply the outer scores at those epochs and the curves that
+    choose the final epoch. Constant learning rate, no early stopping: the
+    validation source only records timestep macro-F1 (SELECTION_METRIC).
+    """
+    model_name = "UniGRU+CRF"
+    print(f"\n{'='*70}")
+    print(f"  Nested LOSO | {model_name} | Variant {variant} | "
+          f"common maximum: {args.epochs} epochs")
+    print(f"  Learning rate is constant. Validation {SELECTION_METRIC} is recorded only.")
+    print(f"{'='*70}")
 
-        train_seqs_norm, _, _ = _normalize_split(train_seqs, train_src_arr, args, variant)
-        val_seqs_norm, _, _ = _normalize_split(val_seqs, val_src_arr, args, variant)
+    task_map = scheme["label_map"]
+    data, input_dim, feature_names = _load_cv_data(variant, data_dir, args, scheme)
 
-        train_dataset = TimestepLabelDataset(train_seqs_norm, train_labels)
-        val_dataset = TimestepLabelDataset(val_seqs_norm, val_labels)
+    def fit_run(train_sources, val_source, capture_epoch):
+        torch.manual_seed(args.seed)
+        np.random.seed(args.seed)
+        (train_seqs, train_labels, train_src,
+         val_seqs, val_labels, val_src) = _split_sessions(
+            variant, data, train_sources, val_source, args)
+        if not train_seqs or not val_seqs:
+            raise ValueError(f"empty split train={list(train_sources)} val={val_source}")
+        print(f"      Train: {len(train_seqs)} sessions from {list(train_sources)}  "
+              f"Val: {len(val_seqs)} sessions from [{val_source}]", flush=True)
 
+        train_norm, _, _ = _normalize_split(train_seqs, train_src, args, variant)
+        val_norm, _, _ = _normalize_split(val_seqs, val_src, args, variant)
         train_loader = DataLoader(
-            train_dataset, batch_size=args.batch_size, shuffle=True,
+            TimestepLabelDataset(train_norm, train_labels),
+            batch_size=args.batch_size, shuffle=True,
             collate_fn=collate_fn, num_workers=num_workers, pin_memory=pin_memory,
         )
+        # Own generator: the per-epoch validation pass must not draw on the
+        # global torch RNG, or scoring would shift the training stream and the
+        # epoch-E checkpoint would not match a fresh E-epoch run.
         val_loader = DataLoader(
-            val_dataset, batch_size=args.batch_size, shuffle=False,
+            TimestepLabelDataset(val_norm, val_labels),
+            batch_size=args.batch_size, shuffle=False,
             collate_fn=collate_fn, num_workers=num_workers, pin_memory=pin_memory,
+            generator=torch.Generator(),
         )
 
         model = UniGRU_CRF(
             input_dim=input_dim, hidden_dim=args.hidden_dim,
             num_classes=N_CLASSES, dropout=args.dropout,
         ).to(device)
-
         optimizer = torch.optim.Adam(
             model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
         )
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="max", factor=0.5, patience=5,
-        )
+        if capture_epoch is not None and not (1 <= capture_epoch <= args.epochs):
+            raise ValueError(f"capture_epoch {capture_epoch} is outside 1..{args.epochs}")
 
-        best_metric, best_state, patience_counter, best_epoch = -1, None, 0, 0
-
+        curve, captured, captured_state = [], None, None
         for epoch in range(args.epochs):
             train_loss = train_crf_one_epoch(model, train_loader, optimizer, device)
             preds_list, true_list = evaluate_crf(model, val_loader, device)
-            preds_flat = np.concatenate(preds_list)
-            true_flat = np.concatenate(true_list)
-            f1_m = f1_score(true_flat, preds_flat, average="macro")
-            scheduler.step(f1_m)
+            score = _ts_macro_f1(true_list, preds_list)
+            curve.append(score)
+            step = epoch + 1
+            if step == capture_epoch:
+                captured = (preds_list, true_list)
+                captured_state = {k: v.detach().cpu().clone()
+                                  for k, v in model.state_dict().items()}
+            if step % 5 == 0 or step == args.epochs or step == capture_epoch:
+                print(f"      epoch {step:3d}/{args.epochs}: loss={train_loss:.4f}  "
+                      f"val_{SELECTION_METRIC}={score:.4f}", flush=True)
 
-            if f1_m > best_metric:
-                best_metric = f1_m
-                best_state = {k: v.clone() for k, v in model.state_dict().items()}
-                patience_counter = 0
-                best_epoch = epoch + 1
-            else:
-                patience_counter += 1
+        out = {"curve": curve, "n_train": len(train_seqs), "n_val": len(val_seqs)}
+        if capture_epoch is not None:
+            preds_list, true_list = captured
+            metrics = _compute_all_metrics(preds_list, true_list, args.boundary_tolerance)
+            metrics = {k: float(v) for k, v in metrics.items()}
+            y_true, y_pred = np.concatenate(true_list), np.concatenate(preds_list)
+            metrics["confusion_matrix"] = confusion_matrix(
+                y_true, y_pred, labels=list(range(N_CLASSES))).tolist()
+            out.update(metrics=metrics, y_true=y_true, y_pred=y_pred)
+            if args.save_model:
+                fold_ckpt = (Path(args.save_model) /
+                             f"stage2_{variant}_{args.label_scheme}_fold-{val_source}.pt")
+                fold_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"model_state": captured_state,
+                            "held_out_source": val_source,
+                            "selected_epoch": capture_epoch,
+                            "model_config": {"input_dim": input_dim,
+                                             "hidden_dim": args.hidden_dim,
+                                             "num_classes": N_CLASSES,
+                                             "dropout": args.dropout}},
+                           fold_ckpt)
+        return out
 
-            if (epoch + 1) % 5 == 0 or patience_counter >= args.patience:
-                acc = accuracy_score(true_flat, preds_flat)
-                seg_f1 = compute_segment_f1(true_list, preds_list, n_classes=N_CLASSES)
-                print(f"    Epoch {epoch+1:3d}: loss={train_loss:.4f}  ts_acc={acc:.4f}  "
-                      f"ts_f1={f1_m:.4f}  seg_f1={seg_f1:.4f}  best={best_metric:.4f}",
-                      flush=True)
-
-            if patience_counter >= args.patience:
-                print(f"    Early stop at epoch {epoch+1}", flush=True)
-                break
-
-        model.load_state_dict(best_state)
-        preds_list, true_list = evaluate_crf(model, val_loader, device)
-        metrics = _compute_all_metrics(preds_list, true_list, args.boundary_tolerance)
-
-        print(f"    Best results (epoch {best_epoch}):")
-        print(f"      Timestep acc:  {metrics['ts_accuracy']:.4f}")
-        print(f"      Timestep F1:   {metrics['ts_f1_macro']:.4f}")
-        print(f"      Segment F1:    {metrics['segment_f1']:.4f}")
-        print(f"      Boundary F1:   {metrics['boundary_f1']:.4f}")
-        print(f"      MCC / kappa:   {metrics['mcc']:.4f} / {metrics['kappa']:.4f}",
-              flush=True)
-
-        fold_results.append({
-            "held_out_source": held_out,
-            "ts_accuracy": float(metrics["ts_accuracy"]),
-            "ts_f1_macro": float(metrics["ts_f1_macro"]),
-            "ts_f1_weighted": float(metrics["ts_f1_weighted"]),
-            "segment_f1": float(metrics["segment_f1"]),
-            "boundary_f1": float(metrics["boundary_f1"]),
-            "mcc": float(metrics["mcc"]),
-            "kappa": float(metrics["kappa"]),
-            "best_epoch": best_epoch,
-            "n_train": len(train_seqs),
-            "n_val": len(val_seqs),
-            "confusion_matrix": confusion_matrix(
-                np.concatenate(true_list), np.concatenate(preds_list),
-                labels=list(range(N_CLASSES))).tolist(),
-        })
-        agg_preds_flat.append(np.concatenate(preds_list))
-        agg_true_flat.append(np.concatenate(true_list))
-
-        # Crash-safety: persist progress after every fold so an interruption
-        # never loses completed folds.
-        if args.save_model:
-            _save_cv_progress(args, variant, fold_results, input_dim,
-                              feature_names, task_map)
-            fold_ckpt = (Path(args.save_model) /
-                         f"stage2_{variant}_{args.label_scheme}_fold-{held_out}.pt")
-            torch.save({"model_state": {k: v.cpu() for k, v in best_state.items()},
-                        "held_out_source": held_out, "best_epoch": best_epoch,
-                        "model_config": {"input_dim": input_dim,
-                                         "hidden_dim": args.hidden_dim,
-                                         "num_classes": N_CLASSES,
-                                         "dropout": args.dropout}},
-                       fold_ckpt)
+    result = run_nested_lodo(list(TRAIN_DATASETS), fit_run, metric=SELECTION_METRIC)
+    fold_results = result["fold_results"]
+    selection = result["selection"]
 
     print_loso_summary(fold_results, [
         "ts_accuracy", "ts_f1_macro", "segment_f1", "boundary_f1", "mcc", "kappa",
     ])
+    print(f"\n  Fresh-fit epoch (mean of the two-dataset curves): "
+          f"{selection['final_epoch']}")
 
-    all_preds = np.concatenate(agg_preds_flat)
-    all_true = np.concatenate(agg_true_flat)
+    all_true, all_preds = result["y_true"], result["y_pred"]
     bundle = metric_bundle(all_true, all_preds, n_classes=N_CLASSES, n_boot=2000)
-    print(f"\n  Chance-corrected agreement (timestep, aggregated, 95% CI):")
+    print(f"\n  Chance-corrected agreement (timestep, outer checkpoints, 95% CI):")
     print(f"    {format_bundle(bundle, keys=['mcc', 'kappa', 'balanced_accuracy'])}")
 
     target_names = [task_map[i] for i in range(N_CLASSES)]
-    print(f"\n  Per-Timestep Classification Report (all folds):")
-    print(classification_report(all_true, all_preds, target_names=target_names, digits=4))
+    print(f"\n  Per-Timestep Classification Report (outer checkpoints aggregated):")
+    print(classification_report(all_true, all_preds, labels=list(range(N_CLASSES)),
+                                target_names=target_names, digits=4, zero_division=0))
 
-    cm = confusion_matrix(all_true, all_preds)
+    cm = confusion_matrix(all_true, all_preds, labels=list(range(N_CLASSES)))
     print("  Confusion Matrix:")
     print(f"  {'':>10s}  " + "  ".join(f"{s:>7s}" for s in TASK_SHORT))
     for i, row in enumerate(cm):
         print(f"  {TASK_SHORT[i]:>10s}  " + "  ".join(f"{v:7d}" for v in row))
 
     if args.save_model:
-        _save_cv_progress(args, variant, fold_results, input_dim, feature_names, task_map)
+        _save_cv_progress(args, variant, fold_results, input_dim, feature_names,
+                          task_map, selection=selection)
 
-    return fold_results, input_dim, feature_names, task_map
+    return fold_results, selection, input_dim, feature_names, task_map
 
 
 # ── Full Training + Test Evaluation ──────────────────────────────────────────
@@ -541,13 +552,15 @@ def run_full_training(variant, data_dir, n_epochs, test_data, input_dim,
     optimizer = torch.optim.Adam(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
+    # Constant learning rate, matching the nested runs that chose n_epochs.
+    # The test set is decoded for logging only; it does not stop or steer training.
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
 
     test_epoch_log = []
 
     for epoch in range(n_epochs):
         train_loss = train_crf_one_epoch(model, train_loader, optimizer, device)
-        scheduler.step()
 
         log_line = f"    Epoch {epoch+1:3d}/{n_epochs}: loss={train_loss:.4f}"
 
@@ -653,7 +666,8 @@ def main():
     parser.add_argument("--test-data", type=str, default=None,
                         help="Path to test pkl (required for full mode)")
     parser.add_argument("--mode", choices=["cv", "full", "both"], default="cv",
-                        help="cv=LOSO only, full=refit+test, both=CV then full")
+                        help="cv=nested epoch selection, full=fresh fit+one test "
+                             "evaluation, both=cv then full")
     parser.add_argument("--save-model", type=str, default=None,
                         help="Directory to save checkpoints")
     parser.add_argument("--cv-checkpoint", type=str, default=None,
@@ -666,9 +680,10 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--epochs", type=int, default=80,
-                        help="Max epochs per fold (CV mode)")
+                        help="Common maximum epochs for every nested run (CV mode)")
     parser.add_argument("--patience", type=int, default=12,
-                        help="Early stopping patience")
+                        help="Unused; kept for old command lines. Nested LOSO "
+                             "does not early-stop.")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--boundary-tolerance", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
@@ -727,11 +742,11 @@ def main():
 
     data_dir = Path(args.data_dir)
 
-    fold_results = None
+    fold_results, selection = None, None
     input_dim, feature_names, task_map = None, None, None
 
     if args.mode in ("cv", "both"):
-        fold_results, input_dim, feature_names, task_map = run_loso_cv(
+        fold_results, selection, input_dim, feature_names, task_map = run_nested_cv(
             args.variant, data_dir, args, scheme, device, pin_memory, num_workers,
         )
         if args.cv_json:
@@ -740,11 +755,13 @@ def main():
                 label_scheme=args.label_scheme, normalize=args.normalize, seed=args.seed,
                 metric_keys=["ts_accuracy", "ts_f1_macro", "segment_f1",
                              "boundary_f1", "mcc", "kappa"],
+                selection=selection,
             )
 
     if args.mode in ("full", "both"):
-        n_epochs = resolve_n_epochs(args, fold_results)
-        print(f"\n  Using n_epochs={n_epochs} for full training")
+        n_epochs = resolve_n_epochs(args, fold_results, selection=selection)
+        print(f"\n  Using n_epochs={n_epochs} for the fresh fit on all "
+              f"development datasets")
 
         test_data = None
         if args.test_data:

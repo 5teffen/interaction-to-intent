@@ -1,5 +1,7 @@
 """Evaluation metrics for Stage 2 per-timestep prediction."""
 
+import warnings
+
 import numpy as np
 from sklearn.metrics import (
     accuracy_score, f1_score, balanced_accuracy_score,
@@ -45,11 +47,20 @@ def metric_bundle(y_true, y_pred, n_classes: int | None = None,
     if n_boot:
         rng = np.random.default_rng(seed)
         n = len(y_true)
-        for _ in range(n_boot):
-            idx = rng.integers(0, n, n)
-            yt, yp = y_true[idx], y_pred[idx]
-            for k, fn in fns.items():
-                boot_stats[k].append(fn(yt, yp))
+        # A resample can miss a class entirely (likely on small eval sets);
+        # balanced accuracy then averages the classes present and warns on
+        # every such resample. That is expected here, so silence it only
+        # inside the bootstrap; the point estimates below still warn.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="y_pred contains classes not in y_true",
+                category=UserWarning,
+            )
+            for _ in range(n_boot):
+                idx = rng.integers(0, n, n)
+                yt, yp = y_true[idx], y_pred[idx]
+                for k, fn in fns.items():
+                    boot_stats[k].append(fn(yt, yp))
 
     out = {}
     for k, fn in fns.items():

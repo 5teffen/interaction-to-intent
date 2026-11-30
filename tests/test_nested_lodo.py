@@ -200,6 +200,41 @@ class NestedProtocolTests(unittest.TestCase):
             run_nested_lodo(SOURCES, fit_run)
 
 
+class NamedMetricTests(unittest.TestCase):
+    """Stage 2 selects on `ts_f1_macro` and has no `f1_macro` key."""
+
+    @staticmethod
+    def _stage2_fit_run(score_key, report=None):
+        inner = _fit_run([])
+
+        def fit_run(train_sources, val_source, capture_epoch):
+            out = inner(train_sources, val_source, capture_epoch)
+            if capture_epoch is not None:
+                f1 = out["metrics"].pop("f1_macro")
+                out["metrics"] = {score_key: f1 if report is None else report,
+                                  "ts_accuracy": f1, "segment_f1": 0.1}
+            return out
+        return fit_run
+
+    def test_selects_on_the_named_metric(self):
+        result = run_nested_lodo(SOURCES, self._stage2_fit_run("ts_f1_macro"),
+                                 metric="ts_f1_macro")
+        by_outer = {r["held_out_source"]: r for r in result["fold_results"]}
+        self.assertEqual(by_outer["weather"]["selected_epoch"], 2)
+        self.assertAlmostEqual(by_outer["weather"]["ts_f1_macro"], DEV["weather"][1])
+        self.assertEqual(result["selection"]["final_epoch"], 5)
+        self.assertEqual(result["selection"]["metric"], "ts_f1_macro")
+
+    def test_missing_metric_is_an_error(self):
+        with self.assertRaises(KeyError):
+            run_nested_lodo(SOURCES, self._stage2_fit_run("ts_f1_macro"))
+
+    def test_named_metric_must_match_the_curve(self):
+        with self.assertRaises(RuntimeError):
+            run_nested_lodo(SOURCES, self._stage2_fit_run("ts_f1_macro", report=0.123),
+                            metric="ts_f1_macro")
+
+
 class ResolveBudgetTests(unittest.TestCase):
     def test_final_epoch_beats_a_legacy_median(self):
         args = _Args()
