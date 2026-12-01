@@ -1,6 +1,5 @@
 """Data loading utilities for projected CSVs and spatial statistics."""
 
-import numpy as np
 import pandas as pd
 from pathlib import Path
 
@@ -25,7 +24,7 @@ def precompute_spatial_stats(
     epsilon: float = 0.05,
 ) -> tuple[dict, dict]:
     """
-    Precompute cluster centroids and normalized local densities for each
+    Precompute cluster centroids and raw neighbor counts for each
     (dataset, projection) pair.
 
     Returns:
@@ -37,8 +36,6 @@ def precompute_spatial_stats(
 
     for key, proj_df in proj_data.items():
         centroids_cache[key] = compute_cluster_centroids(proj_df)
-        d = compute_local_density(proj_df, epsilon=epsilon)
-        d_min, d_max = d.min(), d.max()
-        density_cache[key] = (d - d_min) / (d_max - d_min) if d_max > d_min else np.zeros_like(d)
+        density_cache[key] = compute_local_density(proj_df, epsilon=epsilon)
 
     return centroids_cache, density_cache

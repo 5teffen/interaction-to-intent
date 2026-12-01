@@ -92,13 +92,13 @@ $(TRAIN_CSV):
 
 # ── Shared preprocessing ─────────────────────────────────────────────────────
 features: $(PROC_DIR)/train_temporal.pkl
-$(PROC_DIR)/train_temporal.pkl: $(TRAIN_CSV)
+$(PROC_DIR)/train_temporal.pkl: $(TRAIN_CSV) src/data.py src/features/common.py
 	$(PYTHON) scripts/prepare_features.py \
 		--train-csv $(TRAIN_CSV) --test-csv $(TEST_CSV) \
 		--proj-dir $(PROJ_DIR) --output-dir $(PROC_DIR)
 
 sequences: $(PROC_DIR)/stage2_varB_atomics.pkl
-$(PROC_DIR)/stage2_varB_atomics.pkl: $(TRAIN_CSV)
+$(PROC_DIR)/stage2_varB_atomics.pkl: $(TRAIN_CSV) src/data.py src/features/common.py
 	$(PYTHON) scripts/prepare_sequences.py \
 		--data-csv $(TRAIN_CSV) --test-data-csv $(TEST_CSV) \
 		--proj-dir $(PROJ_DIR) --output-dir $(PROC_DIR) \
