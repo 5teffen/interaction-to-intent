@@ -14,19 +14,19 @@ LOSO cross-validation (mean ± fold std):
 
 | Model | Scheme | Acc | F1-macro | κ |
 |---|---|---|---|---|
-| XGBoost (summary) | 7-class | 0.549 ± 0.029 | 0.548 ± 0.028 | 0.474 |
-| BiGRU (temporal)  | 7-class | 0.568 ± 0.008 | 0.567 ± 0.010 | 0.495 |
-| XGBoost (summary) | 3-class | 0.678 ± 0.013 | 0.659 ± 0.016 | 0.500 |
-| BiGRU (temporal)  | 3-class | 0.692 ± 0.015 | 0.685 ± 0.014 | 0.532 |
+| XGBoost (summary) | 7-class | 0.536 ± 0.020 | 0.535 ± 0.017 | 0.459 |
+| BiGRU (temporal)  | 7-class | 0.550 ± 0.007 | 0.548 ± 0.010 | 0.475 |
+| XGBoost (summary) | 3-class | 0.683 ± 0.006 | 0.665 ± 0.005 | 0.510 |
+| BiGRU (temporal)  | 3-class | 0.666 ± 0.009 | 0.657 ± 0.009 | 0.491 |
 
 Held-out test (recipes):
 
 | Model | Scheme | Acc | F1-macro | κ |
 |---|---|---|---|---|
-| XGBoost | 7-class | 0.621 | 0.624 | 0.556 |
-| BiGRU   | 7-class | 0.598 | 0.602 | 0.531 |
-| XGBoost | 3-class | 0.690 | 0.678 | 0.519 |
-| BiGRU   | 3-class | 0.730 | 0.720 | 0.588 |
+| XGBoost | 7-class | 0.638 | 0.641 | 0.577 |
+| BiGRU   | 7-class | 0.569 | 0.574 | 0.497 |
+| XGBoost | 3-class | 0.713 | 0.703 | 0.556 |
+| BiGRU   | 3-class | 0.724 | 0.713 | 0.579 |
 
 ## Table 1 — Online multi-task classification (UniGRU-CRF)
 
@@ -45,28 +45,29 @@ Metrics: Seg = segment-F1 (primary), TS = timestep-F1, Bnd = boundary-F1 (±3 st
 
 ## Table 2 — Feature ablations (LOSO, ΔF1-macro vs. full model)
 
-Full-model F1-macro — XGBoost: 0.545 (7-class) / 0.655 (3-class);
-BiGRU: 0.567 (7-class) / 0.681 (3-class).
+Full-model F1-macro — XGBoost: 0.535 (7-class) / 0.665 (3-class);
+BiGRU: 0.548 (7-class) / 0.657 (3-class).
 
-XGBoost, drop one feature group:
+BiGRU (temporal features):
 
-| Dropped group | Δ 7-class | Δ 3-class |
-|---|---|---|
-| kinematics          | −0.037 | −0.011 |
-| cluster_composition | −0.030 | −0.014 |
-| trajectory_geometry | −0.026 | −0.028 |
-| dwell               | −0.024 | +0.004 |
-| cluster_dynamics    | −0.021 | +0.003 |
-| coverage            | −0.013 | +0.000 |
-| revisit_timing      | −0.004 | −0.002 |
-| spatial_context     | +0.001 | +0.004 |
+| Configuration | #f | Δ 7-class | Δ 3-class |
+|---|---|---|---|
+| − stateless               | 16 | −0.025 | −0.009 |
+| − stateful                |  8 | −0.064 | −0.068 |
+| − point-level             |  9 | +0.029 | +0.004 |
+| − step-level              | 10 | −0.093 | −0.028 |
+| − anchor-relative         |  1 | +0.009 | −0.012 |
+| − running statistics      |  4 | −0.013 | −0.013 |
+| shuffled timestep order (H4) | – | −0.047 | −0.018 |
 
-BiGRU temporal ablation:
+XGBoost (summary features), drop one feature group:
 
-| Configuration | Δ 7-class | Δ 3-class |
-|---|---|---|
-| − stateful features         | −0.096 | −0.081 |
-| shuffled timestep order (H4)| −0.043 | −0.017 |
-| − stateless features        | −0.024 | −0.015 |
+| Dropped group | #f | Δ 7-class | Δ 3-class |
+|---|---|---|---|
+| aggregated statistics | 22 | −0.050 | −0.026 |
+| distributional        |  5 | −0.006 | −0.023 |
+| rates                 |  3 | +0.006 | +0.003 |
+| cumulative            |  2 | +0.000 | −0.015 |
+| whole-sequence        |  7 | −0.033 | −0.013 |
 
 Reproduce with: `make table1` (both tables' classification rows) and `make table2` (ablations).
